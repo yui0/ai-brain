@@ -1,0 +1,31 @@
+[package]
+name = "ai-brain"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "*"
+whisper-rs = "*"
+cpal = "*"
+rubato = "*"         # リサンプリング用
+hound = "*"          # wav保存用（デバッグ用）
+poll-promise = "*"   # 非同期処理
+dirs = "*"
+tinyfiledialogs = "*"
+# マルチメディアデコーダー (mp4, mp3, wavなどに対応)
+symphonia = { version = "*", features = ["all"] } 
+# symphonia でファイルを読み込むためのクレート
+#symphonia-bundle-mp4 = "0.5.3" 
+symphonia-bundle-mp3 = "*" 
+# tokio (非同期処理が必要な場合)
+tokio = { version = "*", features = ["full"], optional = true }
+
+# Windowsでコンソール出さない
+[[bin]]
+name = "ai-brain"
+path = "src/main.rs"
+
+[target.x86_64-pc-windows-msvc.dependencies]
+windows = { version = "*", features = [
+    "Win32_UI_WindowsAndMessaging",
+] }

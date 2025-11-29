@@ -1,0 +1,475 @@
+use eframe::egui;
+use whisper_rs::{WhisperContext, WhisperContextParameters};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::{Arc, Mutex};
+use poll_promise::Promise;
+use rubato::{FftFixedIn, Resampler};
+use egui::{FontId, TextStyle, Color32, Rounding};
+
+use rfd::FileDialog;
+use std::path::{Path, PathBuf};
+
+use symphonia::core::{
+    audio::{SampleBuffer, SignalSpec},
+    codecs::{DecoderOptions, CODEC_TYPE_NULL},
+    errors::Error as SymphoniaError,
+    formats::FormatOptions,
+    io::{MediaSourceStream, MediaSourceStreamOptions},
+    meta::MetadataOptions,
+    probe::Hint,
+};
+
+const WHISPER_SAMPLE_RATE: u32 = 16000;
+
+// ----------------------------------------------------
+// 1. 日本語フォント自動選択
+// ----------------------------------------------------
+fn get_font_paths() -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            "C:/Windows/Fonts/yugothib.ttf".to_owned(),
+            "C:/Windows/Fonts/meiryo.ttc".to_owned(),
+            "C:/Windows/Fonts/msgothic.ttc".to_owned(),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            "/System/Library/Fonts/Supplemental/HiraKakuProN-W3.otf".to_owned(),
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc".to_owned(),
+            "/System/Library/Fonts/AppleGothic.ttf".to_owned(),
+        ]
+    } else if cfg!(unix) {
+        let mut paths = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            paths.push(format!("{}/.fonts/NotoSansJP-Regular.otf", home.to_string_lossy()));
+            paths.push(format!("{}/.local/share/fonts/NotoSansJP-Regular.otf", home.to_string_lossy()));
+        }
+        paths.extend(vec![
+            "/usr/share/fonts/ja/TrueType/NotoSansCJKjp-Regular.otf".to_owned(),
+            "/usr/share/fonts/truetype/noto/NotoSansCJKjp-Regular.otf".to_owned(),
+            "/usr/share/fonts/opentype/noto/NotoSansCJKjp-Regular.otf".to_owned(),
+            "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf".to_owned(),
+        ]);
+        paths
+    } else {
+        Vec::new()
+    }
+}
+
+fn try_load_font_data() -> Option<egui::FontData> {
+    for path in get_font_paths() {
+        println!("Loading: {}", path);
+        if let Ok(data) = std::fs::read(&path) {
+            println!("成功: 日本語フォントをロード: {}", path);
+            return Some(egui::FontData::from_owned(data));
+        }
+    }
+    eprintln!("警告: 日本語フォントが見つかりません。デフォルトを使用します。");
+    None
+}
+
+// ----------------------------------------------------
+// 2. オーディオファイル読み込み＆16kHzモノラル変換
+// ----------------------------------------------------
+fn load_and_decode_audio(path: &Path) -> Result<Vec<f32>, String> {
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("ファイルを開けません: {}", e))?;
+
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| format!("フォーマット検出失敗: {:?}", e))?;
+
+    let mut format = probed.format;
+
+    // ここで先に track を clone して取り出しておく（borrow checker 回避）
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or("オーディオトラックが見つかりません")?
+        .clone();
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("デコーダー作成失敗: {}", e))?;
+
+    let mut final_samples = Vec::new();
+    let mut resampler: Option<FftFixedIn<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("パケット読み込みエラー: {:?}", e)),
+        };
+
+        if packet.track_id() != track.id {
+            continue;
+        }
+
+        match decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let spec: SignalSpec = *audio_buf.spec();
+                let duration = audio_buf.capacity() as u64;
+
+                let mut sample_buf = SampleBuffer::<f32>::new(duration, spec);
+                sample_buf.copy_interleaved_ref(audio_buf);
+
+                let channels = spec.channels.count();
+                let mut channel_vecs: Vec<Vec<f32>> = (0..channels).map(|_| Vec::new()).collect();
+
+                for frame in sample_buf.samples().chunks(channels) {
+                    for (ch, &sample) in frame.iter().enumerate() {
+                        channel_vecs[ch].push(sample);
+                    }
+                }
+
+                // リサンプラーは初回だけ作成
+                if resampler.is_none() {
+                    if let Some(sample_rate) = track.codec_params.sample_rate {
+                        if sample_rate != WHISPER_SAMPLE_RATE {
+                            resampler = Some(
+                                FftFixedIn::<f32>::new(
+                                    sample_rate as usize,
+                                    WHISPER_SAMPLE_RATE as usize,
+                                    1024,
+                                    2,
+                                    channels,
+                                )
+                                .map_err(|e| format!("Resampler作成失敗: {:?}", e))?,
+                            );
+                        }
+                    }
+                }
+
+                let processed = if let Some(r) = &mut resampler {
+                    r.process(&channel_vecs, None)
+                        .map_err(|e| format!("リサンプリング失敗: {:?}", e))?
+                } else {
+                    channel_vecs
+                };
+
+                // モノラルにダウンミックス
+                for i in 0..processed[0].len() {
+                    let sum: f32 = processed.iter().map(|ch| ch[i]).sum();
+                    let avg = sum / processed.len() as f32;
+                    final_samples.push(avg);
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("デコードエラー: {:?}", e)),
+        }
+    }
+
+    Ok(final_samples)
+}
+
+// ----------------------------------------------------
+// 3. アプリ本体
+// ----------------------------------------------------
+enum AudioProcessingResult {
+    Transcription(String),
+    FileDecoded(Vec<f32>, PathBuf),
+    Error(String),
+    Canceled,
+}
+
+struct WhisperApp {
+    status: String,
+    transcription: String,
+    is_recording: bool,
+    audio_buffer: Arc<Mutex<Vec<f32>>>,
+    context: Arc<WhisperContext>,
+    current_promise: Option<Promise<AudioProcessingResult>>,
+    stream: Option<cpal::Stream>,
+    file_path: Option<PathBuf>,
+    input_config: Option<cpal::SupportedStreamConfig>,
+}
+
+impl WhisperApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut style = (*cc.egui_ctx.style()).clone();
+        let mut fonts = egui::FontDefinitions::default();
+
+        if let Some(font_data) = try_load_font_data() {
+            fonts.font_data.insert("japanese_font".to_owned(), font_data);
+            fonts.families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "japanese_font".to_owned());
+        }
+
+        style.text_styles.insert(TextStyle::Heading, FontId::new(32.0, egui::FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Body, FontId::new(20.0, egui::FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Button, FontId::new(20.0, egui::FontFamily::Proportional));
+
+        cc.egui_ctx.set_fonts(fonts);
+
+        // ピンクテーマ
+        let pink = Color32::from_rgb(255, 182, 193);
+        let light = Color32::from_rgb(255, 230, 238);
+        let dark = Color32::from_rgb(230, 150, 170);
+
+        style.visuals.panel_fill = light;
+        style.visuals.extreme_bg_color = light;
+        style.visuals.widgets.inactive.bg_fill = pink;
+        style.visuals.widgets.hovered.bg_fill = dark;
+        style.visuals.widgets.active.bg_fill = dark;
+        style.visuals.widgets.inactive.rounding = Rounding::same(12.0);
+        style.visuals.widgets.hovered.rounding = Rounding::same(15.0);
+
+        cc.egui_ctx.set_style(style);
+
+        let context = WhisperContext::new_with_params(
+            "models/ggml-large-v3-turbo.bin",
+            WhisperContextParameters::default(),
+        )
+        .expect("Whisperモデル読み込み失敗（models/ggml-large-v3-turbo.bin を置いてね）");
+
+        Self {
+            status: "準備完了".to_owned(),
+            transcription: String::new(),
+            is_recording: false,
+            audio_buffer: Arc::new(Mutex::new(Vec::new())),
+            context: Arc::new(context),
+            current_promise: None,
+            stream: None,
+            file_path: None,
+            input_config: None,
+        }
+    }
+
+    fn transcribe_audio(&mut self, audio: Vec<f32>) {
+        self.status = "文字起こし中…".to_owned();
+        let ctx = self.context.clone();
+
+        let promise = Promise::spawn_thread("transcribe", move || {
+            let mut state = ctx.create_state().expect("state作成失敗");
+            let mut params = whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
+            params.set_language(Some("ja"));
+            params.set_translate(false);
+            params.set_print_timestamps(false);
+
+            state.full(params, &audio).expect("Whisper推論失敗");
+
+            let mut text = String::new();
+            let n = state.full_n_segments().unwrap_or(0);
+            for i in 0..n {
+                if let Ok(seg) = state.full_get_segment_text(i) {
+                    text.push_str(&seg);
+                }
+            }
+            AudioProcessingResult::Transcription(text.trim().to_string())
+        });
+
+        self.current_promise = Some(promise);
+    }
+
+    fn start_recording(&mut self) {
+        self.is_recording = true;
+        self.status = "録音中…".to_owned();
+        self.audio_buffer.lock().unwrap().clear();
+
+        let buffer = self.audio_buffer.clone();
+        let host = cpal::default_host();
+        let device = host.default_input_device().expect("マイクが見つかりません");
+        let config = device.default_input_config().expect("マイク設定取得失敗");
+
+        self.input_config = Some(config.clone());
+
+        let stream = device
+            .build_input_stream(
+                &config.into(),
+                move |data: &[f32], _: &_| {
+                    buffer.lock().unwrap().extend_from_slice(data);
+                },
+                |err| eprintln!("録音エラー: {}", err),
+                None,
+            )
+            .expect("ストリーム作成失敗");
+
+        stream.play().unwrap();
+        self.stream = Some(stream);
+    }
+
+    fn stop_recording_and_transcribe(&mut self) {
+        self.is_recording = false;
+        if let Some(s) = self.stream.take() {
+            drop(s);
+        }
+
+        let recorded = {
+            let mut lock = self.audio_buffer.lock().unwrap();
+            std::mem::take(&mut *lock)
+        };
+
+        let audio_16k = if let Some(conf) = &self.input_config {
+            let sample_rate = conf.sample_rate().0;
+            let num_channels = conf.channels() as usize;
+
+            if sample_rate != WHISPER_SAMPLE_RATE {
+                // ステレオ等の場合も正しく扱うためにチャンネルごとに同じデータを入れる
+                let channel_data: Vec<Vec<f32>> = (0..num_channels)
+                    .map(|_| recorded.clone())
+                    .collect();
+
+                let mut resampler = FftFixedIn::<f32>::new(
+                    sample_rate as usize,
+                    WHISPER_SAMPLE_RATE as usize,
+                    1024,
+                    2,
+                    num_channels,
+                )
+                .expect("Resampler作成失敗");
+
+                let resampled = resampler
+                    .process(&channel_data, None)
+                    .expect("リサンプリング失敗");
+
+                // モノラルにする（全チャンネルの平均）
+                let mut mono = vec![0f32; resampled[0].len()];
+                for ch in resampled {
+                    for (i, s) in ch.iter().enumerate() {
+                        mono[i] += s / num_channels as f32;
+                    }
+                }
+                mono
+            } else {
+                // 16kHz の場合はチャンネル数に関係なく平均してモノラル化
+                if num_channels > 1 {
+                    let mut mono = vec![0f32; recorded.len() / num_channels];
+                    for (i, chunk) in recorded.chunks(num_channels).enumerate() {
+                        let sum: f32 = chunk.iter().sum();
+                        mono[i] = sum / num_channels as f32;
+                    }
+                    mono
+                } else {
+                    recorded
+                }
+            }
+        } else {
+            recorded
+        };
+
+        self.transcribe_audio(audio_16k);
+    }
+}
+
+impl eframe::App for WhisperApp {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("ai-brain");
+
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                ui.style_mut().spacing.item_spacing.x = 20.0;
+                let btn_size = egui::vec2(200.0, 50.0);
+
+                let rec_text = if self.is_recording { "停止して文字起こし" } else { "録音開始" };
+                if ui.add_sized(btn_size, egui::Button::new(rec_text)).clicked() {
+                    if self.is_recording {
+                        self.stop_recording_and_transcribe();
+                    } else {
+                        self.start_recording();
+                    }
+                }
+
+                if ui.add_sized(btn_size, egui::Button::new("ファイルを選択")).clicked() {
+                    if self.current_promise.is_none() && !self.is_recording {
+                        let promise = Promise::spawn_thread("file_dialog", move || {
+                            let path = FileDialog::new()
+                                .add_filter("音声・動画", &["mp3", "wav", "flac", "m4a", "mp4", "ogg", "webm"])
+                                .pick_file();
+
+                            match path {
+                                Some(p) => match load_and_decode_audio(&p) {
+                                    Ok(data) => AudioProcessingResult::FileDecoded(data, p),
+                                    Err(e) => AudioProcessingResult::Error(e),
+                                },
+                                None => AudioProcessingResult::Canceled,
+                            }
+                        });
+                        self.current_promise = Some(promise);
+                        self.status = "ファイル読み込み中…".to_owned();
+                    }
+                }
+
+                if ui.add_sized(btn_size, egui::Button::new("クリア")).clicked() {
+                    self.transcription.clear();
+                    self.file_path = None;
+                    self.status = "準備完了".to_owned();
+                }
+            });
+
+            ui.add_space(15.0);
+            ui.label(format!("ステータス: {}", self.status));
+            if let Some(p) = &self.file_path {
+                ui.label(format!("ファイル: {}", p.file_name().unwrap().to_string_lossy()));
+            }
+
+            ui.separator();
+            ui.heading("文字起こし結果");
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.transcription)
+                        .code_editor()
+                        .desired_rows(15)
+                        .lock_focus(true),
+                );
+            });
+
+            if let Some(promise) = &self.current_promise {
+                if let Some(result) = promise.ready() {
+                    match result {
+                        AudioProcessingResult::Transcription(text) => {
+                            self.transcription = text.clone();
+                            self.status = "完了".to_owned();
+                            self.current_promise = None;
+                        }
+                        AudioProcessingResult::FileDecoded(data, path) => {
+                            self.file_path = Some(path.clone());
+                            self.transcribe_audio(data.clone());
+                        }
+                        AudioProcessingResult::Error(e) => {
+                            self.status = format!("エラー: {}", e);
+                            self.current_promise = None;
+                        }
+                        AudioProcessingResult::Canceled => {
+                            self.status = "準備完了".to_owned();
+                            self.current_promise = None;
+                        }
+                    }
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 700.0])
+            .with_resizable(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "ai-brain — Whisper Desktop App",
+        options,
+        Box::new(|cc| Ok(Box::new(WhisperApp::new(cc)))),
+    )
+}

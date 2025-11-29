@@ -1,0 +1,7 @@
+# ggml形式のモデル（whisper.cpp互換）をダウンロード
+# https://huggingface.co/ggerganov/whisper.cpp/tree/main
+
+# 例: large-v3-turbo (1.5GB程度、精度ほぼlarge-v3と同じで2倍速)
+wget https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+# または日本語特化なら
+wget https://huggingface.co/mesolitica/whisper-large-v3-malay-ggml/resolve/main/ggml-large-v3-turbo.bin

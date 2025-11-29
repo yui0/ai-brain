@@ -1,0 +1,326 @@
+use eframe::egui;
+use whisper_rs::{WhisperContext, WhisperContextParameters};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::{Arc, Mutex};
+use poll_promise::Promise;
+use rubato::Resampler;
+use egui::{FontId, TextStyle, Color32, Rounding, Stroke};
+
+// ----------------------------------------------------
+// ## 1. フォントパス自動選択ロジック
+// ----------------------------------------------------
+
+/// OSに応じて、文字化けしにくい日本語フォントの候補パスを返します。
+fn get_font_paths() -> Vec<String> {
+    if cfg!(windows) {
+        // Windows: 游ゴシック (Yu Gothic UI) または メイリオ (Meiryo) を試行
+        vec![
+            // Yu Gothic UI (標準のUIフォント)
+            "C:/Windows/Fonts/yugothib.ttf".to_owned(),
+            // Meiryo (以前の標準)
+            "C:/Windows/Fonts/meiryo.ttc".to_owned(),
+            // MS Gothic (最終手段)
+            "C:/Windows/Fonts/msgothic.ttc".to_owned(),
+        ]
+    } else if cfg!(target_os = "macos") {
+        // macOS: ヒラギノ角ゴ (Hiragino Kaku Gothic) または 游ゴシック (YuGothic)
+        vec![
+            // Hiragino Sans GB/W3
+            "/System/Library/Fonts/Supplemental/HiraKakuProN-W3.otf".to_owned(),
+            // YuGothic
+            "/System/Library/Fonts/Supplemental/YuGothic.ttc".to_owned(),
+            // 標準的な日本語フォント
+            "/System/Library/Fonts/Supplemental/AppleGothic.ttf".to_owned(),
+        ]
+    } else if cfg!(unix) {
+        // Linux (Ubuntu/Debian系を想定): Noto Sans JP または Takao P Gothic
+        let mut paths = Vec::new();
+
+        // ユーザーのホームディレクトリを取得してフォントディレクトリをチェック
+        if let Some(home) = dirs::home_dir() {
+            paths.push(format!("{}/.fonts/NotoSansJP-Regular.otf", home.to_string_lossy()));
+            paths.push(format!("{}/.local/share/fonts/NotoSansJP-Regular.otf", home.to_string_lossy()));
+        }
+
+        // システム全体の一般的なパス
+        paths.extend(vec![
+            // Noto Sans JP (Google提供、モダンなLinux環境で普及)
+            "/usr/share/fonts/ja/TrueType/NotoSansCJKjp-Regular.otf".to_owned(),
+            "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf".to_owned(),
+            "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.otf".to_owned(),
+            // IPA / Takao Gothic
+            "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf".to_owned(),
+            "/usr/share/fonts/truetype/ipa/ipagp.ttf".to_owned(),
+        ]);
+        paths
+    } else {
+        // その他のOS: デフォルト
+        Vec::new()
+    }
+}
+
+/// 候補パスから読み込みに成功した最初のフォントデータを返します。
+fn try_load_font_data() -> Option<egui::FontData> {
+    for path in get_font_paths() {
+        println!("Trying: {}", path);
+        if let Ok(font_data) = std::fs::read(&path) {
+            println!("💡 成功: 日本語フォントをロードしました: {}", path);
+            return Some(egui::FontData::from_owned(font_data));
+        }
+    }
+    eprintln!("⚠️ 警告: 日本語フォントが見つかりませんでした。デフォルトフォントを使用します。");
+    None
+}
+
+// ----------------------------------------------------
+// ## 2. アプリケーションコード
+// ----------------------------------------------------
+
+struct WhisperApp {
+    status: String,
+    transcription: String,
+    is_recording: bool,
+    audio_buffer: Arc<Mutex<Vec<f32>>>,
+    context: Arc<WhisperContext>,
+    current_promise: Option<Promise<String>>,
+    #[allow(dead_code)]
+    stream: Option<cpal::Stream>,
+}
+
+impl WhisperApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // --- 日本語フォントと可愛いデザインの適用 ---
+        let mut style = (*cc.egui_ctx.style()).clone();
+        
+        // フォントのロードと設定
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(font_data) = try_load_font_data() {
+            fonts.font_data.insert(
+                "japanese_font".to_owned(),
+                font_data
+            );
+            
+            // 全てのテキストスタイルに日本語フォントを追加
+            fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap()
+                .insert(0, "japanese_font".to_owned());
+
+            // フォントサイズの調整
+            style.text_styles.insert(TextStyle::Heading, FontId::new(28.0, egui::FontFamily::Proportional));
+            style.text_styles.insert(TextStyle::Body, FontId::new(18.0, egui::FontFamily::Proportional));
+            style.text_styles.insert(TextStyle::Button, FontId::new(18.0, egui::FontFamily::Proportional));
+            style.text_styles.insert(TextStyle::Monospace, FontId::new(16.0, egui::FontFamily::Proportional));
+        } else {
+            // フォントが見つからない場合のサイズ調整
+            style.text_styles.insert(TextStyle::Heading, FontId::new(28.0, egui::FontFamily::Proportional));
+            style.text_styles.insert(TextStyle::Body, FontId::new(18.0, egui::FontFamily::Proportional));
+            style.text_styles.insert(TextStyle::Button, FontId::new(18.0, egui::FontFamily::Proportional));
+            style.text_styles.insert(TextStyle::Monospace, FontId::new(16.0, egui::FontFamily::Proportional));
+        }
+
+        cc.egui_ctx.set_fonts(fonts);
+
+
+        // 可愛らしいパステルカラーのスタイル設定 (前回と同じ)
+        let pink_main = Color32::from_rgb(255, 192, 203); // パステルピンク
+        let light_pink = Color32::from_rgb(255, 223, 230);
+        let dark_pink = Color32::from_rgb(204, 153, 170);
+
+        style.visuals.window_fill = light_pink;
+        style.visuals.panel_fill = light_pink;
+        style.visuals.extreme_bg_color = light_pink;
+        style.visuals.widgets.noninteractive.bg_fill = light_pink;
+        
+        style.visuals.widgets.inactive.bg_fill = pink_main;
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::BLACK);
+        style.visuals.widgets.inactive.rounding = Rounding::same(10.0);
+        
+        style.visuals.widgets.hovered.bg_fill = dark_pink;
+        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        style.visuals.widgets.hovered.rounding = Rounding::same(12.0);
+
+        style.visuals.widgets.active.bg_fill = dark_pink;
+        style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        style.visuals.widgets.active.rounding = Rounding::same(12.0);
+
+        style.visuals.code_bg_color = Color32::from_rgb(255, 250, 240); // アイボリー
+        //style.visuals.text_color = Color32::BLACK; 
+
+        cc.egui_ctx.set_style(style);
+        // --- 設定終わり ---
+
+        let context = WhisperContext::new_with_params(
+            "models/ggml-large-v3-turbo.bin",
+            WhisperContextParameters::default(),
+        ).expect("モデル読み込み失敗");
+
+        Self {
+            status: "✨ 準備完了".to_owned(),
+            transcription: "".to_owned(),
+            is_recording: false,
+            audio_buffer: Arc::new(Mutex::new(Vec::new())),
+            context: Arc::new(context),
+            current_promise: None,
+            stream: None,
+        }
+    }
+
+    fn start_recording(&mut self) {
+        self.is_recording = true;
+        self.status = "🔴 録音中...".to_owned();
+        self.audio_buffer.lock().unwrap().clear();
+
+        let audio_buffer = self.audio_buffer.clone();
+        let host = cpal::default_host();
+        let device = host.default_input_device().expect("マイクが見つかりません");
+        let config = device.default_input_config().unwrap();
+
+        let stream = device.build_input_stream(
+            &config.into(),
+            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                let mut buffer = audio_buffer.lock().unwrap();
+                buffer.extend_from_slice(data);
+            },
+            |err| eprintln!("録音エラー: {}", err),
+            None,
+        ).unwrap();
+
+        stream.play().unwrap();
+        self.stream = Some(stream);
+    }
+
+    fn stop_recording_and_transcribe(&mut self) {
+        self.is_recording = false;
+        self.status = "💬 文字起こし中...".to_owned();
+        
+        if let Some(stream) = self.stream.take() {
+            drop(stream);
+        }
+
+        let audio = self.audio_buffer.lock().unwrap().clone();
+        let context = self.context.clone();
+
+        const INPUT_SAMPLE_RATE: u32 = 48000; 
+        const WHISPER_SAMPLE_RATE: u32 = 16000;
+
+        let promise = Promise::spawn_thread("Whisper Transcribe", move || {
+            let mut state = context.create_state().expect("state作成失敗");
+            
+            let audio_16k = if INPUT_SAMPLE_RATE != WHISPER_SAMPLE_RATE {
+                // rubato::FftFixedIn::new(入力レート, 出力レート, チャンクサイズ, nbr_taps, チャネル数)
+                let mut resampler = rubato::FftFixedIn::<f32>::new(
+                    INPUT_SAMPLE_RATE as usize, 
+                    WHISPER_SAMPLE_RATE as usize, 
+                    1024, 
+                    2, 
+                    1
+                ).unwrap();
+                
+                resampler.process(&[&audio], None).unwrap()[0].clone()
+            } else {
+                audio
+            };
+            
+            let mut params = whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
+            
+            params.set_language(Some("ja"));
+            params.set_translate(false); 
+
+            state.full(params, &audio_16k)
+                .expect("推論失敗");
+
+            let mut text = String::new();
+            let num_segments = state.full_n_segments().expect("セグメント数取得失敗");
+            for i in 0..num_segments {
+                let segment = state.full_get_segment_text(i as i32).expect("セグメント取得失敗");
+                text.push_str(&segment);
+                text.push(' ');
+            }
+            text.trim().to_string()
+        });
+
+        self.current_promise = Some(promise);
+    }
+}
+
+impl eframe::App for WhisperApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("🌸 ai-brain");
+
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                ui.style_mut().spacing.item_spacing = egui::vec2(20.0, 0.0);
+                
+                let button_text = if self.is_recording { 
+                    "⏹ 停止して文字起こし" 
+                } else { 
+                    "🎙️ 録音開始" 
+                };
+
+                let button_size = egui::vec2(180.0, 40.0); 
+
+                if ui.add_sized(button_size, egui::Button::new(button_text))
+                    .clicked() {
+                    if self.is_recording {
+                        self.stop_recording_and_transcribe();
+                    } else {
+                        self.start_recording();
+                    }
+                }
+
+                if ui.add_sized(button_size, egui::Button::new("🗑️ クリア"))
+                    .clicked() {
+                    self.transcription.clear();
+                    self.status = "✨ 準備完了".to_owned();
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.label(format!("ステータス: {}", self.status));
+
+            ui.separator();
+
+            ui.heading("📝 文字起こし結果");
+            
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let desired_height = ui.available_height() - 10.0; 
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.transcription)
+                        .code_editor()
+                        .desired_width(ui.available_width())
+                        .desired_rows(10)
+                        .min_size(egui::vec2(ui.available_width(), desired_height.max(150.0)))
+                        .lock_focus(true)
+                );
+            });
+
+            if let Some(promise) = &self.current_promise {
+                if let Some(result) = promise.ready() {
+                    self.transcription = result.clone();
+                    self.status = "✅ 完了".to_owned();
+                    self.current_promise = None;
+                }
+            }
+            if self.current_promise.is_some() {
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([800.0, 600.0])
+            .with_min_inner_size([400.0, 300.0])
+            .with_resizable(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Whisper Desktop App (Rust)",
+        native_options,
+        Box::new(|cc| Ok(Box::new(WhisperApp::new(cc)))),
+    )
+}
